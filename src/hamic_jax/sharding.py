@@ -17,7 +17,77 @@ import jax
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-__all__ = ["DeviceLayout", "device_label", "peak_memory_gib"]
+__all__ = [
+    "DeviceLayout",
+    "V5E_REFERENCE_CHIPS",
+    "device_label",
+    "fit_micro_batch",
+    "peak_memory_gib",
+]
+
+# The config's ``micro_batch_size`` is global across the data mesh and is authored for
+# the documented v5e-8 baseline (docs/architecture/tpu-jax/04-tpu-runtime.md §4): a
+# v5e-8 sees ``micro_batch_size / 8`` rows per chip. Every v5e chip has the same 16 GiB
+# of HBM whatever the slice size, so a smaller slice must keep that per-chip geometry.
+V5E_REFERENCE_CHIPS = 8
+
+
+def _parallel(batch_size: int, chips: int) -> int:
+    """Largest divisor of ``batch_size`` among ``chips``, as :meth:`DeviceLayout.for_batch`."""
+    return next((size for size in range(chips, 0, -1) if batch_size % size == 0), 1)
+
+
+def _tpu_name(kind: str) -> str | None:
+    """Short generation name for a TPU ``device_kind`` (``v5e``, ``v5p``, ``v6e``)."""
+    lowered = kind.lower()
+    if "v5 lite" in lowered:
+        return "v5e"
+    if "v6 lite" in lowered:
+        return "v6e"
+    match = re.search(r"v\d+[a-z]?", lowered)
+    return match.group(0) if match is not None else None
+
+
+def fit_micro_batch(
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    seq_len: int,
+    devices: Sequence[Any] | None = None,
+) -> tuple[int, int]:
+    """Scale an eight-chip v5e micro-batch down to this slice, keeping tokens per step.
+
+    A slice with fewer than eight v5e chips leaves each chip with
+    ``micro_batch_size / chips`` rows, which overflows the 16 GiB of a single chip. This
+    keeps the per-chip micro-batch of the reference slice and raises the accumulation
+    count so the optimizer step consumes the same number of tokens.
+
+    Returns:
+        The fitted ``(micro_batch_size, grad_accum_steps)``. Unchanged on non-v5e devices
+        and whenever the current per-chip micro-batch already fits the reference.
+
+    Raises:
+        ValueError: If the step's token count cannot be preserved exactly; the geometry
+            would then define a different run. Use a run id for that new identity.
+    """
+    available = tuple(jax.local_devices() if devices is None else devices)
+    if not available:
+        raise RuntimeError("no JAX devices are visible")
+    if micro_batch_size < 1 or grad_accum_steps < 1 or seq_len < 1:
+        raise ValueError("batch geometry must be positive")
+    if _tpu_name(str(available[0].device_kind)) != "v5e":
+        return micro_batch_size, grad_accum_steps
+    chips = len(available)
+    reference = micro_batch_size // _parallel(micro_batch_size, V5E_REFERENCE_CHIPS)
+    if micro_batch_size // _parallel(micro_batch_size, chips) <= reference:
+        return micro_batch_size, grad_accum_steps
+    fitted = reference * chips
+    tokens_per_step = seq_len * micro_batch_size * grad_accum_steps
+    if tokens_per_step % (seq_len * fitted):
+        raise ValueError(
+            f"cannot keep {tokens_per_step} tokens per step with micro_batch_size "
+            f"{fitted} on {chips} v5e chip(s); give this geometry its own run id"
+        )
+    return fitted, tokens_per_step // (seq_len * fitted)
 
 
 @dataclass(frozen=True)
@@ -44,10 +114,7 @@ class DeviceLayout:
         available = tuple(jax.local_devices() if devices is None else devices)
         if not available:
             raise RuntimeError("no JAX devices are visible")
-        count = next(
-            (size for size in range(len(available), 0, -1) if batch_size % size == 0),
-            1,
-        )
+        count = _parallel(batch_size, len(available))
         array = np.asarray(available[:count], dtype=object)
         return cls(mesh=Mesh(array, ("data",)), data_parallel=count)
 
@@ -102,12 +169,7 @@ def device_label() -> str:
     backend = jax.default_backend()
     kind = str(devices[0].device_kind) if devices else backend
     if backend == "tpu":
-        lowered = kind.lower()
-        # JAX reports the v5e and v6e chips as "TPU v5 lite" and "TPU v6 lite".
-        name = "v5e" if "v5 lite" in lowered else "v6e" if "v6 lite" in lowered else None
-        if name is None:
-            match = re.search(r"v\d+[a-z]?", lowered)
-            name = match.group(0) if match is not None else "tpu"
+        name = _tpu_name(kind) or "tpu"
         return f"{name}-{len(devices)}"
     return f"{backend}-{len(devices)}"
 

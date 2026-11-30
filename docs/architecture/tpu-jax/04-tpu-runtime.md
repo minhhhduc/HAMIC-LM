@@ -80,6 +80,8 @@ Examples for the current recipes:
 
 The table is an existence proof, not a recommendation; the actual micro-batch is chosen from memory measurements. If the division is not integral, the run has a different global batch and is a **new identity** (D-T16). Record `global_batch_tokens` and `tokens_per_step` in the manifest.
 
+`sharding.fit_micro_batch` keeps the table's per-chip geometry on smaller slices. Every v5e chip has 16 GiB of HBM whatever the slice size, so a one-chip v5e-1 would otherwise receive all 192 rows of the reference config and fail at compile time with a HBM OOM. On v5e the helper caps the per-chip micro-batch at `micro_batch_size / 8` and raises `grad_accum_steps` so the optimizer step still consumes the same tokens; it leaves v5e-8 and larger slices unchanged and refuses geometries it cannot preserve exactly. The fitted geometry is part of `TrainingConfig.identity()`, so checkpoints written under a different slice geometry are rejected on resume rather than silently changing the trajectory.
+
 ## 5. Compilation and XLA flags
 
 Start with defaults. Do not cargo-cult flags. Candidate flags are benchmark-gated and recorded with the run:
